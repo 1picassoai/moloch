@@ -66,7 +66,22 @@ Open `http://localhost:8080` in your browser or point any OpenAI-compatible IDE 
 
 ## Architecture Deep Dive
 
-See [docs/MOLOCH_AI_ON_SOC.md](docs/MOLOCH_AI_ON_SOC.md) for the full **AI-on-SoC** technical specification, Mermaid actor-fabric & 4-tier memory diagrams, and v0.1 vs v0.2 roadmap.
+See [docs/MOLOCH_AI_ON_SOC.md](docs/MOLOCH_AI_ON_SOC.md) for the full **AI-on-SoC** technical specification, Mermaid actor-fabric & 4-tier memory diagrams, and v0.1 technical details.
+
+---
+
+## Future Roadmap — Toward a Complete Local AI Ecosystem
+
+MOLOCH v0.1 establishes the core **AI-on-SoC** foundation (Student + Teacher + Compiler + 4-Tier Memory Fabric in one `<= 3 MiB` Pure Vulkan binary). Next releases expand MOLOCH into a self-contained, persistent local AI ecosystem:
+
+- **Built-In Long-Term Memory (`MemoryActor`):** Native persistent episodic & project memory embedded directly inside the SoC — remembering your codebase conventions, past compiler fixes, architectural decisions, and preferences across sessions completely offline.
+- **Beyond Coding — Multi-Domain Specialist Actors:** Dynamic, on-demand specialist actors for research, DevOps/infrastructure, data analysis, security auditing, documentation, and verification running over the same virtual actor fabric.
+- **Surgical Diff Patching & Full Project Test Suites:** Moving from file-level sandbox checks to workspace-aware incremental builds, line-level diff repairs, and full test-runner integration (`ctest`, `pytest`, `cargo test`, `npm test`).
+- **OS-Level Zero-Trust Sandboxing:** Hardened Linux namespace / `seccomp` / `rlimit` isolation inside `CompilerActor` for safely executing untrusted generated code and toolchains.
+- **Instant Project Checkpoints (`.orokv` Snapshots):** Persisting `256K` KV Vault state and hot expert working sets to NVMe for sub-second warm switching between repositories and tasks.
+- **Multi-Node Consumer GPU Fabric:** Linking multiple everyday 8–16 GB desktops or laptops over LAN into a unified actor fabric while keeping the zero-dependency Pure Vulkan 1.2 footprint.
+
+---
 
 ## License
 
