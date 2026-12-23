@@ -1,0 +1,224 @@
+// main.cpp — OROCHI Native v0.3.0 Single-Binary CLI Entrypoint & Lightweight Dispatcher
+// Modular Translation Units (build/obj/*.o):
+//   src/main.cpp                - CLI parsing + GGUF shard arch sniffer (zero Vulkan/engine headers)
+//   src/server/tiered_http.cpp  - Unified HTTP/Web UI/SSE server + single OROCHI_CHAT_UI_HTML copy
+//   src/run_dsv41.cpp           - DeepSeek-V4.1-Flash-1214 (763B) Pure Vulkan 1.2 + AVX-512 engine
+//   src/run_qwen35.cpp          - Qwen3.5-397B-A17B Pure Vulkan 1.2 + AVX-512 engine
+//   src/run_dense.cpp           - DenseVulkanEngine + Persistent Repo Brains (.orokv) + Ollama API
+//   build/embedded_spv.cpp      - Single copy of all SPIR-V compute shaders (extern const)
+#include "cli_dispatch.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace orochi;
+
+static bool file_exists(const std::string& p) {
+#ifdef _WIN32
+    DWORD a = GetFileAttributesA(p.c_str());
+    return (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) == 0);
+#else
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static std::vector<std::string> discover_gguf_shards(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> res;
+    std::error_code ec;
+    if (fs::is_directory(path, ec)) {
+        for (const auto& e : fs::directory_iterator(path, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            std::string fn = e.path().filename().string();
+            if (fn.size() > 5 && fn.substr(fn.size() - 5) == ".gguf" &&
+                fn.find("Engram") == std::string::npos && fn.find("engram") == std::string::npos &&
+                fn.find("dspark") == std::string::npos) {
+                res.push_back(e.path().string());
+            }
+        }
+        std::sort(res.begin(), res.end());
+        return res;
+    }
+    auto p = path.rfind("-of-");
+    if (p != std::string::npos && p >= 6 && path[p - 6] == '-') {
+        std::string prefix = path.substr(0, p - 5);
+        std::string suffix = path.substr(p);
+        int total = std::atoi(path.substr(p + 4, 5).c_str());
+        for (int i = 1; i <= total; ++i) {
+            char buf[16]; std::snprintf(buf, sizeof(buf), "%05d", i);
+            std::string cand = prefix + buf + suffix;
+            if (fs::exists(cand, ec)) res.push_back(cand);
+        }
+        if (!res.empty()) return res;
+    }
+    res.push_back(path);
+    return res;
+}
+
+static void print_usage(const char* prog) {
+    std::printf("OROCHI Native v0.3.0 (Pure C++17 + Vulkan 1.2 · Persistent Repo Brains (.orokv) · DP4A B=64 Prefill · OpenAI + Ollama API)\n");
+    std::printf("Usage:\n");
+    std::printf("  %s probe\n", prog);
+    std::printf("  %s pack <model.gguf|hf-repo|local-dir> <repo-dir-or-file> -o <repo.orokv> [--ctx 65536] [--max-tokens 60000]\n", prog);
+    std::printf("  %s run <model.gguf|hf-repo|local-dir> --brain <repo.orokv> --port 8080 [--host 0.0.0.0] [--ctx 65536]\n", prog);
+    std::printf("  %s run <model.gguf|hf-repo|local-dir> --prompt \"...\" [--brain <repo.orokv>] [--max-tokens 512] [--ctx 16384] [--temp 0.0]\n", prog);
+    std::printf("  %s run <model.gguf|hf-repo|local-dir> --port 8080 [--models-dir <dir>] [--brains-dir <dir>] [--ctx 32768]\n", prog);
+    std::printf("  %s -m <model.gguf> --port 8080 [-c 32768]    (llama-server compatible flags)\n", prog);
+    std::printf("  %s decide <hf-repo-or-local-dir> --request '<json-or-@file>' [--repeat 1]\n", prog);
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+#else
+    if (!std::getenv("VK_ICD_FILENAMES") && file_exists("/etc/vulkan/icd.d/nvidia_icd.json")) {
+        setenv("VK_ICD_FILENAMES", "/etc/vulkan/icd.d/nvidia_icd.json", 0);
+    }
+#endif
+
+    if (argc >= 2 && (std::string(argv[1]) == "probe" || std::string(argv[1]) == "--probe")) {
+        return run_probe_gpu();
+    }
+    if (argc >= 2 && (std::string(argv[1]) == "-h" || std::string(argv[1]) == "--help")) {
+        print_usage(argv[0]);
+        return 0;
+    }
+
+    CliOptions opt;
+    opt.prog = argv[0];
+
+    int hw_threads = std::max(1, (int)std::thread::hardware_concurrency());
+#ifndef _WIN32
+    if (FILE* cf = std::fopen("/sys/fs/cgroup/cpu.max", "r")) {
+        long long q = 0, p = 0;
+        if (std::fscanf(cf, "%lld %lld", &q, &p) == 2 && q > 0 && p > 0) {
+            int cg = std::max(1, (int)(q / p));
+            if (cg < hw_threads) hw_threads = cg;
+        }
+        std::fclose(cf);
+    } else if (FILE* fq = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r")) {
+        long long q = 0, p = 100000;
+        if (std::fscanf(fq, "%lld", &q) == 1 && q > 0) {
+            if (FILE* fp = std::fopen("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r")) {
+                long long pv = 0;
+                if (std::fscanf(fp, "%lld", &pv) == 1 && pv > 0) p = pv;
+                std::fclose(fp);
+            }
+            int cg = std::max(1, (int)(q / p));
+            if (cg < hw_threads) hw_threads = cg;
+        }
+        std::fclose(fq);
+    }
+#endif
+    opt.threads = std::min(16, hw_threads);
+
+    int arg_i = 1;
+    if (argc >= 2) {
+        std::string cmd = argv[1];
+        if (cmd == "run" || cmd == "serve") {
+            arg_i = 2;
+            if (arg_i < argc && argv[arg_i][0] != '-') opt.spec = argv[arg_i++];
+        } else if (cmd == "pack") {
+            opt.is_pack_cmd = true;
+            arg_i = 2;
+            if (arg_i < argc && argv[arg_i][0] != '-') opt.spec = argv[arg_i++];
+            if (arg_i < argc && argv[arg_i][0] != '-') opt.pack_source = argv[arg_i++];
+        } else if (cmd == "decide") {
+            opt.is_decide_cmd = true;
+            arg_i = 2;
+            if (arg_i < argc && argv[arg_i][0] != '-') opt.spec = argv[arg_i++];
+        }
+    }
+
+    for (int i = arg_i; i < argc; ++i) {
+        std::string a = argv[i];
+        if ((a == "-m" || a == "--model") && i + 1 < argc) opt.spec = argv[++i];
+        else if ((a == "-o" || a == "--output") && i + 1 < argc) opt.pack_out = argv[++i];
+        else if (a == "--source" && i + 1 < argc) opt.pack_source = argv[++i];
+        else if (a == "--brain" && i + 1 < argc) opt.brain_path = argv[++i];
+        else if (a == "--brains-dir" && i + 1 < argc) opt.brains_dir = argv[++i];
+        else if ((a == "--prompt" || a == "-p") && i + 1 < argc) opt.prompt = argv[++i];
+        else if (a == "--request" && i + 1 < argc) opt.dec_req = argv[++i];
+        else if (a == "--repeat" && i + 1 < argc) opt.dec_repeat = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--port" && i + 1 < argc) opt.port = std::atoi(argv[++i]);
+        else if (a == "--host" && i + 1 < argc) opt.host = argv[++i];
+        else if (a == "--models-dir" && i + 1 < argc) opt.models_dir = argv[++i];
+        else if ((a == "--ctx" || a == "-c" || a == "--ctx-size" || a == "--max-ctx") && i + 1 < argc) opt.ctx = std::atoi(argv[++i]);
+        else if ((a == "--max-tokens" || a == "-n" || a == "--n-predict") && i + 1 < argc) {
+            int v = std::atoi(argv[++i]);
+            if (opt.is_pack_cmd) opt.pack_max_toks = v;
+            else                 opt.max_tok = v;
+        }
+        else if ((a == "--threads" || a == "-t") && i + 1 < argc) opt.threads = std::atoi(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc) { opt.temp = std::strtof(argv[++i], nullptr); opt.temp_set = true; }
+        else if (a == "--spec") opt.enable_spec = true;
+        else if (a == "--no-spec") opt.enable_spec = false;
+        else if (a == "--no-cache") opt.use_cache = false;
+        else if (a == "--ple" && i + 1 < argc) opt.ple_path = argv[++i];
+        else if (a == "--no-engram") opt.ple_path = "none";
+        else if (a == "--student" && i + 1 < argc) opt.student_path = argv[++i];
+        else if (a == "--student-ctx" && i + 1 < argc) opt.student_ctx = std::max(2048, std::atoi(argv[++i]));
+        else if (a == "--selftest") opt.run_selftest = true;
+    }
+    if (opt.student_path.empty()) {
+        if (const char* se = std::getenv("OROCHI_STUDENT_MODEL")) {
+            if (*se) opt.student_path = se;
+        }
+    }
+
+    if (opt.spec.empty()) {
+        print_usage(argv[0]);
+        return 0;
+    }
+
+    // Native DeepSeek-V4.1-Flash-1214 (763B) & Qwen3.5-397B-A17B (397B) Pure Vulkan 1.2 + AVX-512 Dispatch
+    {
+        auto ds_shards = discover_gguf_shards(opt.spec);
+        bool is_dsv41 = false;
+        bool is_qwen35_tiered = false;
+        if (!ds_shards.empty()) {
+            FILE* f = std::fopen(ds_shards[0].c_str(), "rb");
+            if (f) {
+                char buf[4096];
+                size_t n = std::fread(buf, 1, sizeof(buf), f);
+                std::fclose(f);
+                if (n > 24 && std::memcmp(buf, "GGUF", 4) == 0) {
+                    std::string hdr(buf, n);
+                    if (hdr.find("deepseek41") != std::string::npos) is_dsv41 = true;
+                    else if (hdr.find("qwen35moe") != std::string::npos) {
+                        uint64_t total_b = 0;
+                        for (const auto& sp : ds_shards) {
+                            std::error_code ec;
+                            total_b += std::filesystem::file_size(sp, ec);
+                        }
+                        if (total_b > 40ULL * 1024ULL * 1024ULL * 1024ULL) is_qwen35_tiered = true;
+                    }
+                }
+            }
+        }
+        if (is_qwen35_tiered) return run_qwen35(opt);
+        if (is_dsv41) return run_dsv41(opt);
+    }
+
+    return run_dense(opt);
+}

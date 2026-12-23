@@ -1,0 +1,73 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Fast Walsh-Hadamard Transform (block size 128, normalized by 1/sqrt(128))
+// Uses subgroupShuffleXor for strides 1..16 (0 barriers!) + only 2 SMEM barriers for strides 32 & 64!
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer InBuf    { float x_in[]; };
+layout(std430, binding = 1) buffer          OutBuf   { float x_out[]; };
+layout(std430, binding = 2) readonly buffer ScaleBuf { float inv_s[]; };
+
+layout(push_constant) uniform PC {
+    uint N;      // mode 0: total floats (B*H or kh2); mode 1: H (per token)
+    uint H;      // mode 0: >0 scales x_in by inv_s; mode 1: P (largest pow2 <= nb128, <= 64)
+    uint s_off;  // mode 0: offset in inv_s; mode 1: nb128 (H / 128)
+    uint mode;   // 0 = intra-block FWHT-128 (x_in -> x_out), 1 = cross-block Full-H FWHT-P in-place on x_out
+} pc;
+
+shared float s[128];
+
+void run_strided_fwht(uint tok_base, uint b0, uint P, uint tid) {
+    float v[64];
+    for (uint i = 0u; i < P; ++i) v[i] = x_out[tok_base + ((b0 + i) << 7u) + tid];
+    for (uint stride = 1u; stride < P; stride <<= 1u) {
+        for (uint i = 0u; i < P; i += (stride << 1u)) {
+            for (uint j = 0u; j < stride; ++j) {
+                float a = v[i + j];
+                float b = v[i + j + stride];
+                v[i + j]          = a + b;
+                v[i + j + stride] = a - b;
+            }
+        }
+    }
+    float inv_sq = inversesqrt(float(P));
+    for (uint i = 0u; i < P; ++i) x_out[tok_base + ((b0 + i) << 7u) + tid] = v[i] * inv_sq;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (pc.mode == 1u) {
+        uint tok_base = gl_WorkGroupID.x * pc.N;
+        uint P  = pc.H;
+        uint nb = pc.s_off;
+        if (P >= 2u && P <= 64u) {
+            run_strided_fwht(tok_base, 0u, P, tid);
+            if (nb > P) run_strided_fwht(tok_base, nb - P, P, tid);
+        }
+        return;
+    }
+    uint base = gl_WorkGroupID.x * 128u;
+    uint idx  = base + tid;
+    if (idx >= pc.N) return;
+    float v = x_in[idx];
+    if (pc.H > 0u) v *= inv_s[pc.s_off + (idx % pc.H)];
+    for (uint stride = 1u; stride <= 16u; stride <<= 1u) {
+        float p = subgroupShuffleXor(v, stride);
+        v = ((tid & stride) == 0u) ? (v + p) : (p - v);
+    }
+    s[tid] = v;
+    barrier();
+    {
+        float p = s[tid ^ 32u];
+        v = ((tid & 32u) == 0u) ? (v + p) : (p - v);
+    }
+    barrier();
+    s[tid] = v;
+    barrier();
+    {
+        float p = s[tid ^ 64u];
+        v = ((tid & 64u) == 0u) ? (v + p) : (p - v);
+    }
+    x_out[idx] = v * 0.08838834764831845; // 1 / sqrt(128)
+}

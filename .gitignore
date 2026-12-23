@@ -1,0 +1,32 @@
+# Build artifacts & compiled binaries
+build/
+release-*/
+*.o
+*.so
+*.dylib
+*.dll
+*.exe
+*.spv
+*.ptx
+*.cubin
+
+# Local model weights & JIT caches
+*.gguf
+*.safetensors
+*.orokv
+*.slab
+*.host_slab
+*.cache
+*.oro
+*.bin
+*.pt
+*.pth
+
+# Python & OS noise
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+*.log
+.env
